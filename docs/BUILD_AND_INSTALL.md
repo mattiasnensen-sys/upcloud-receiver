@@ -49,6 +49,23 @@ This command:
 2. Injects `upcloudreceiver` into the receivers list
 3. Builds `./_build/otelcol-contrib-upcloud` with `ocb`
 
+For the pinned 0.146.1 distribution, the build prepares the checksum-verified
+k8sclusterreceiver v0.146.0 in a private temporary directory and applies
+the reviewed dormant restart observation overlay. The ordinary receiver
+constructor never binds the observer or metric adapter. The existing raw
+restart gauge and all receiver/processor/exporter configuration are unchanged.
+
+The temporary module replacement is generated for the duration of this build.
+The source overlay and downloaded manifest are owned by this invocation and
+removed on normal or failed exit (including handled INT, TERM and HUP).
+The existing distribution output is retained by its normal build/release
+owner; regenerate it with this command for another build instead of reusing
+the temporary replacement path in a generated manifest or go.mod. If a
+process is forcibly killed, the exact printed or inventoried run-owned
+voximo-collector-build.* temporary directory is eligible for owner removal
+only after confirming the build process is inactive. Module downloads use
+the existing shared Go cache; no additional cache is created.
+
 Container build (official contrib runtime base):
 
 ```bash
