@@ -1,0 +1,2025 @@
+--- a/watcher.go
++++ b/watcher.go
+@@ -23,6 +23,8 @@
+ 	batchv1 "k8s.io/api/batch/v1"
+ 	corev1 "k8s.io/api/core/v1"
+ 	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/apimachinery/pkg/runtime/schema"
+ 	"k8s.io/client-go/informers"
+ 	"k8s.io/client-go/kubernetes"
+@@ -42,6 +44,7 @@
+ 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/pod"
+ 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/replicaset"
+ 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/replicationcontroller"
++	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/restartobserver"
+ 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/service"
+ 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/k8sclusterreceiver/internal/statefulset"
+ )
+@@ -63,6 +66,9 @@
+ 	initialSyncTimedOut *atomic.Bool
+ 	config              *Config
+ 	entityLogConsumer   consumer.Logs
++
++	// Nil in ordinary receiver construction. Internal fixture-only opt-in.
++	restartObservers map[string]*restartobserver.Tracker
+ 
+ 	// For mocking.
+ 	makeClient               func(apiConf k8sconfig.APIConfig) (kubernetes.Interface, error)
+@@ -232,7 +238,7 @@
+ 	switch kind {
+ 	case gvk.Pod:
+ 		for ns, factory := range factories {
+-			rw.setupInformer(kind, ns, factory.Core().V1().Pods().Informer())
++			rw.setupInformer(kind, ns, rw.podInformer(ns, factory))
+ 		}
+ 	case gvk.Node:
+ 		if len(rw.config.Namespaces) == 0 && rw.config.Namespace == "" && len(factories) >= 1 {
+@@ -296,6 +302,32 @@
+ 		rw.logger.Error("Could not setup an informer for provided group version kind",
+ 			zap.String("group version kind", kind.String()))
+ 	}
++}
++
++// podInformer preserves the factory-owned Pod stream. The experimental
++// acquisition observer is only installed for an explicitly injected fixture map.
++func (rw *resourceWatcher) podInformer(namespace string, factory informers.SharedInformerFactory) cache.SharedIndexInformer {
++	if rw.restartObservers == nil {
++		return factory.Core().V1().Pods().Informer()
++	}
++	tracker := restartobserver.New()
++	rw.restartObservers[namespace] = tracker
++	if namespace == metadata.ClusterWideInformerKey {
++		namespace = metav1.NamespaceAll
++	}
++	return factory.InformerFor(&corev1.Pod{}, func(client kubernetes.Interface, resync time.Duration) cache.SharedIndexInformer {
++		pods := client.CoreV1().Pods(namespace)
++		lw := &cache.ListWatch{
++			ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
++				return pods.List(ctx, options)
++			},
++			WatchFuncWithContext: pods.Watch,
++		}
++		return cache.NewSharedIndexInformer(
++			cache.ToListWatcherWithWatchListSemantics(tracker.Wrap(lw), client),
++			&corev1.Pod{}, resync, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
++		)
++	})
+ }
+ 
+ // startWatchingResources starts up all informers.
+@@ -318,8 +350,22 @@
+ }
+ 
+ // setupInformer adds event handlers to informers and setups a metadataStore.
+-func (rw *resourceWatcher) setupInformer(gvk schema.GroupVersionKind, namespace string, informer cache.SharedIndexInformer) {
+-	err := informer.SetTransform(transformObject)
++func (rw *resourceWatcher) setupInformer(kind schema.GroupVersionKind, namespace string, informer cache.SharedIndexInformer) {
++	transform := transformObject
++	if kind == gvk.Pod && rw.restartObservers != nil {
++		transform = func(obj any) (any, error) {
++			result, err := transformObject(obj)
++			if err == nil {
++				if input, ok := obj.(*corev1.Pod); ok {
++					if projected, ok := result.(*corev1.Pod); ok {
++						projected.ResourceVersion = input.ResourceVersion
++					}
++				}
++			}
++			return result, err
++		}
++	}
++	err := informer.SetTransform(transform)
+ 	if err != nil {
+ 		rw.logger.Error("error setting informer transform function", zap.Error(err))
+ 	}
+@@ -331,7 +377,7 @@
+ 	if err != nil {
+ 		rw.logger.Error("error adding event handler to informer", zap.Error(err))
+ 	}
+-	rw.metadataStore.Setup(gvk, namespace, informer.GetStore())
++	rw.metadataStore.Setup(kind, namespace, informer.GetStore())
+ }
+ 
+ func (rw *resourceWatcher) onAdd(obj any) {
+--- /dev/null
++++ b/internal/restartobserver/observer.go
+@@ -0,0 +1,452 @@
++// Package restartobserver is an inert receiver-local acquisition observer.
++// It never initiates a Kubernetes request or exports a metric.
++package restartobserver
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"sync"
++	"time"
++
++	core "k8s.io/api/core/v1"
++	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/watch"
++	"k8s.io/client-go/tools/cache"
++)
++
++const maxIdentities = 4096
++const maxVersions = 65536
++
++// Key is scoped to one underlying collector/cluster acquisition stream.
++type Key struct {
++	UID, Container string
++}
++
++// Reading distinguishes the lower bound from complete historical coverage.
++// Epoch coverage is always unknown across an observer restart or relist.
++type Reading struct {
++	Observed uint64
++	Unknown  bool
++}
++
++type entry struct {
++	Reading
++	count int32
++	namespace, pod string
++}
++
++type versionKey struct{ uid, rv string }
++
++// Tracker is owned by a single existing Pod informer. All methods serialize
++// list/watch generations; readers never observe partially applied snapshots.
++type Tracker struct {
++	mu                                sync.Mutex
++	generation                        uint64
++	current                           map[Key]entry
++	pending                           map[Key]entry
++	versions                          map[versionKey][32]byte
++	cursor                            string
++	active, opened, baseline, limited bool
++	snapshotRV                        string
++	metricAdapterBound                bool
++	metricClock                       func() time.Time
++	metricBuckets                     map[int64]map[Key]uint64
++	metricPoints                      int
++	metricClosed                      int64
++	metricLastEvent                   time.Time
++	metricInvalid                     bool
++}
++
++func New() *Tracker {
++	return &Tracker{current: make(map[Key]entry), versions: make(map[versionKey][32]byte)}
++}
++
++// Read returns a copy. Unknown remains true until a later window-specific
++// continuity proof exists; live transport and VM admission are intentionally absent.
++func (t *Tracker) Read() map[Key]Reading {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	out := make(map[Key]Reading, len(t.current))
++	for k, v := range t.current {
++		out[k] = v.Reading
++	}
++	return out
++}
++
++// Coverage separates source acquisition state from historical completeness.
++// Even an active stream is not a wall-clock watermark for the alert window.
++type Coverage struct {
++	SnapshotEstablished, StreamActive, Truncated, WindowUnknown bool
++}
++
++func (t *Tracker) Coverage() Coverage {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	return Coverage{SnapshotEstablished: t.baseline, StreamActive: t.active,
++		Truncated: t.limited, WindowUnknown: true}
++}
++
++func (t *Tracker) discontinuity() {
++	t.baseline = false
++	t.active = false
++	t.opened = false
++	t.pending = nil
++	for k, v := range t.current {
++		v.Unknown = true
++		t.current[k] = v
++	}
++}
++
++func (t *Tracker) startSnapshot() uint64 {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.generation++
++	t.discontinuity()
++	t.pending = make(map[Key]entry)
++	t.versions = make(map[versionKey][32]byte)
++	t.limited = false
++	t.snapshotRV = ""
++	return t.generation
++}
++
++func counts(p *core.Pod) (map[string]int32, bool) {
++	if p.UID == "" || p.ResourceVersion == "" || len(p.Status.ContainerStatuses) > maxIdentities {
++		return nil, false
++	}
++	out := make(map[string]int32, len(p.Status.ContainerStatuses))
++	for _, c := range p.Status.ContainerStatuses {
++		if c.Name == "" || c.RestartCount < 0 {
++			return nil, false
++		}
++		if _, ok := out[c.Name]; ok {
++			return nil, false
++		}
++		out[c.Name] = c.RestartCount
++	}
++	return out, true
++}
++
++// On budget exhaustion, latch unknown until a fresh authoritative snapshot.
++// Do not evict replay history and continue attributing unknown samples as restarts.
++func (t *Tracker) limit() {
++	t.limited = true
++	t.discontinuity()
++}
++
++func (t *Tracker) remember(p *core.Pod, c map[string]int32) (fresh bool, valid bool) {
++	key := versionKey{string(p.UID), p.ResourceVersion}
++	encoded, err := json.Marshal(c) // string/integer map, deterministic key ordering
++	if err != nil {
++		return false, false
++	}
++	fingerprint := sha256.Sum256(encoded)
++	if previous, ok := t.versions[key]; ok {
++		return false, previous == fingerprint
++	}
++	if len(t.versions) >= maxVersions {
++		t.limit()
++		return false, false
++	}
++	t.versions[key] = fingerprint
++	return true, true
++}
++
++func (t *Tracker) snapshotPod(p *core.Pod) {
++	if t.limited {
++		return
++	}
++	c, ok := counts(p)
++	if !ok {
++		t.limit()
++		return
++	}
++	fresh, valid := t.remember(p, c)
++	if !valid {
++		t.limit()
++		return
++	}
++	if !fresh {
++		return
++	}
++	for name, count := range c {
++		k := Key{string(p.UID), name}
++		if _, ok := t.pending[k]; !ok && len(t.pending) >= maxIdentities {
++			t.limit()
++			return
++		}
++		// Previously observed positive evidence survives relist for retained identities.
++		v := t.current[k]
++		v.count = count
++		v.namespace, v.pod = p.Namespace, p.Name
++		v.Unknown = true
++		t.pending[k] = v
++	}
++}
++
++func (t *Tracker) finishSnapshot(rv string) {
++	if rv == "" || t.limited {
++		t.limit()
++		return
++	}
++	for k, v := range t.current {
++		if _, ok := t.pending[k]; !ok {
++			if len(t.pending) >= maxIdentities {
++				t.limit()
++				return
++			}
++			v.count = -1
++			v.Unknown = true
++			t.pending[k] = v
++		}
++	}
++	t.current = t.pending
++	t.pending = nil
++	t.cursor = rv
++	t.baseline = true
++	// A completed LIST provides a baseline, but only a successful Watch
++	// open can establish an active stream. Watch-list completion already
++	// has that open proof.
++	t.active = t.opened
++}
++
++func (t *Tracker) listPage(g uint64, p *core.PodList, err error) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if g != t.generation {
++		return
++	}
++	if err != nil || p == nil || p.ResourceVersion == "" {
++		t.limit()
++		return
++	}
++	if t.snapshotRV != "" && t.snapshotRV != p.ResourceVersion {
++		t.limit()
++		return
++	}
++	t.snapshotRV = p.ResourceVersion
++	for i := range p.Items {
++		t.snapshotPod(&p.Items[i])
++	}
++	if p.Continue == "" {
++		t.finishSnapshot(p.ResourceVersion)
++	}
++}
++
++func (t *Tracker) listGeneration(continuation bool) uint64 {
++	if !continuation {
++		return t.startSnapshot()
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.pending == nil {
++		t.limit()
++	}
++	return t.generation
++}
++
++func (t *Tracker) startWatch(o meta.ListOptions) uint64 {
++	if o.SendInitialEvents != nil && *o.SendInitialEvents {
++		return t.startSnapshot()
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.generation++
++	// Only exact opaque resume of the last accepted stream position is eligible.
++	if !t.baseline || t.cursor == "" || o.ResourceVersion != t.cursor {
++		t.discontinuity()
++	}
++	t.active = false
++	t.opened = false
++	return t.generation
++}
++
++func (t *Tracker) openWatch(g uint64) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if g != t.generation || t.limited || (!t.baseline && t.pending == nil) {
++		return
++	}
++	t.opened = true
++	// An initial watch-list remains noncounting until the verified marker.
++	t.active = t.baseline
++}
++
++func (t *Tracker) event(g uint64, e watch.Event) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if g != t.generation || t.limited || !t.opened {
++		return
++	}
++	if e.Type == watch.Error {
++		// The failed generation may still have queued underlying events.
++		// Fence them and discard its incomplete initial snapshot.
++		t.discontinuity()
++		t.generation++
++		return
++	}
++	if e.Type == watch.Bookmark {
++		o, ok := e.Object.(meta.Object)
++		if !ok || o.GetResourceVersion() == "" {
++			t.limit()
++			return
++		}
++		if t.pending != nil {
++			if o.GetAnnotations()["k8s.io/initial-events-end"] == "true" {
++				t.finishSnapshot(o.GetResourceVersion())
++			}
++			return
++		}
++		if t.active {
++			t.cursor = o.GetResourceVersion()
++		}
++		return
++	}
++	p, ok := e.Object.(*core.Pod)
++	if !ok {
++		t.limit()
++		return
++	}
++	if t.pending != nil {
++		if e.Type != watch.Added {
++			t.limit()
++			return
++		}
++		t.snapshotPod(p)
++		return
++	}
++	if !t.active {
++		return
++	}
++	if e.Type != watch.Added && e.Type != watch.Modified && e.Type != watch.Deleted {
++		t.limit()
++		return
++	}
++	c, valid := counts(p)
++	if !valid {
++		t.limit()
++		return
++	}
++	fresh, valid := t.remember(p, c)
++	if !valid {
++		t.limit()
++		return
++	}
++	if !fresh {
++		return
++	}
++	uid := string(p.UID)
++	// A missing status is an unknown interval. Retain the prior lower bound;
++	// subsequent reappearance must rebaseline instead of inferring a jump.
++	for k, v := range t.current {
++		if k.UID != uid {
++			continue
++		}
++		if _, ok := c[k.Container]; !ok {
++			v.count = -1
++			v.Unknown = true
++			t.current[k] = v
++		}
++	}
++	for name, count := range c {
++		k := Key{uid, name}
++		v, ok := t.current[k]
++		if !ok {
++			if len(t.current) >= maxIdentities {
++				t.limit()
++				return
++			}
++			v = entry{Reading: Reading{Unknown: true}, count: -1}
++		}
++		// Count only known positive transitions on the same authoritative stream.
++		if v.count >= 0 && count >= v.count {
++			increment := uint64(count - v.count)
++			v.Observed += increment
++			t.recordMetricIncrement(k, increment)
++		}
++		if count < v.count || v.count < 0 {
++			v.Unknown = true
++		}
++		v.count = count
++		v.namespace, v.pod = p.Namespace, p.Name
++		if e.Type == watch.Deleted {
++			v.count = -1
++		}
++		t.current[k] = v
++	}
++	t.cursor = p.ResourceVersion
++}
++
++func (t *Tracker) endWatch(g uint64, failed bool) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if g != t.generation {
++		return
++	}
++	t.active = false
++	t.opened = false
++	if failed || t.pending != nil {
++		t.discontinuity()
++	}
++	t.generation++
++}
++
++// Wrap reuses the supplied existing ListWatch. All options, errors and events
++// are forwarded unchanged, with the original cancellation/Stop lifecycle.
++func (t *Tracker) Wrap(lw cache.ListerWatcherWithContext) *cache.ListWatch {
++	return &cache.ListWatch{
++		ListWithContextFunc: func(ctx context.Context, o meta.ListOptions) (runtime.Object, error) {
++			g := t.listGeneration(o.Continue != "")
++			v, err := lw.ListWithContext(ctx, o)
++			p, _ := v.(*core.PodList)
++			t.listPage(g, p, err)
++			return v, err
++		},
++		WatchFuncWithContext: func(ctx context.Context, o meta.ListOptions) (watch.Interface, error) {
++			g := t.startWatch(o)
++			w, err := lw.WatchWithContext(ctx, o)
++			if err != nil {
++				t.endWatch(g, true)
++				return w, err
++			}
++			t.openWatch(g)
++			p := &forwardWatch{result: make(chan watch.Event), stop: make(chan struct{})}
++			go func() {
++				defer close(p.result)
++				defer w.Stop()
++				defer t.endWatch(g, false)
++				for {
++					select {
++					case <-ctx.Done():
++						return
++					case <-p.stop:
++						return
++					case e, ok := <-w.ResultChan():
++						if !ok {
++							return
++						}
++						t.event(g, e)
++						select {
++						case p.result <- e:
++						case <-ctx.Done():
++							return
++						case <-p.stop:
++							return
++						}
++					}
++				}
++			}()
++			return p, nil
++		},
++	}
++}
++
++type forwardWatch struct {
++	result chan watch.Event
++	stop   chan struct{}
++	once   sync.Once
++}
++
++func (w *forwardWatch) Stop()                          { w.once.Do(func() { close(w.stop) }) }
++func (w *forwardWatch) ResultChan() <-chan watch.Event { return w.result }
+--- /dev/null
++++ b/internal/restartobserver/observer_test.go
+@@ -0,0 +1,530 @@
++package restartobserver
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	core "k8s.io/api/core/v1"
++	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/watch"
++	"k8s.io/client-go/tools/cache"
++)
++
++func pod(rv string, count int32) *core.Pod {
++	return &core.Pod{ObjectMeta: meta.ObjectMeta{UID: "uid", Name: "pod", Namespace: "test", ResourceVersion: rv}, Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{{Name: "c", RestartCount: count}}}}
++}
++func assert(t *testing.T, tr *Tracker, n uint64) {
++	t.Helper()
++	v, ok := tr.Read()[Key{"uid", "c"}]
++	if !ok || v.Observed != n || !v.Unknown {
++		t.Fatalf("expected lower bound %d and unknown coverage, got %+v %v", n, v, ok)
++	}
++}
++func snap(tr *Tracker, rv string, c int32) {
++	g := tr.startSnapshot()
++	tr.listPage(g, &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: rv}, Items: []core.Pod{*pod(rv, c)}}, nil)
++}
++func stream(tr *Tracker, rv string) uint64 {
++	g := tr.startWatch(meta.ListOptions{ResourceVersion: rv})
++	tr.openWatch(g)
++	return g
++}
++func send(tr *Tracker, g uint64, rv string, n int32) {
++	tr.event(g, watch.Event{Type: watch.Modified, Object: pod(rv, n)})
++}
++
++func TestResetReplayAndGap(t *testing.T) {
++	tr := New()
++	snap(tr, "list", 4)
++	g := stream(tr, "list")
++	send(tr, g, "z", 5)
++	assert(t, tr, 1)
++	send(tr, g, "z", 5)
++	send(tr, g, "a", 0)
++	send(tr, g, "b", 3)
++	assert(t, tr, 4)
++	send(tr, g, "z", 5)
++	assert(t, tr, 4)
++	tr.endWatch(g, false)
++	g2 := stream(tr, "b")
++	send(tr, g, "stale-generation", 99)
++	send(tr, g2, "c", 4)
++	assert(t, tr, 5)
++	tr.endWatch(g2, true)
++	g3 := stream(tr, "other")
++	send(tr, g3, "d", 30)
++	assert(t, tr, 5)
++	snap(tr, "new-list", 30)
++	g4 := stream(tr, "new-list")
++	send(tr, g4, "e", 31)
++	assert(t, tr, 6)
++}
++func TestOmittedAndDeleted(t *testing.T) {
++	tr := New()
++	snap(tr, "l", 4)
++	g := stream(tr, "l")
++	p := pod("without", 50)
++	p.Status.ContainerStatuses = nil
++	tr.event(g, watch.Event{Type: watch.Modified, Object: p})
++	send(tr, g, "after", 9)
++	assert(t, tr, 0)
++	send(tr, g, "next", 10)
++	assert(t, tr, 1)
++	tr.event(g, watch.Event{Type: watch.Deleted, Object: pod("deleted", 11)})
++	assert(t, tr, 2)
++	// No inferred jump if a previously absent identity becomes visible again.
++	send(tr, g, "return", 20)
++	assert(t, tr, 2)
++}
++func TestWatchListInitialAndExpired(t *testing.T) {
++	tr := New()
++	snap(tr, "old", 10)
++	g := stream(tr, "old")
++	send(tr, g, "one", 11)
++	assert(t, tr, 1)
++	tr.event(g, watch.Event{Type: watch.Error, Object: &meta.Status{Code: 410}})
++	yes := true
++	g2 := tr.startWatch(meta.ListOptions{SendInitialEvents: &yes})
++	tr.openWatch(g2)
++	tr.event(g2, watch.Event{Type: watch.Added, Object: pod("new", 14)})
++	assert(t, tr, 1)
++	tr.event(g2, watch.Event{Type: watch.Bookmark, Object: &core.Pod{ObjectMeta: meta.ObjectMeta{ResourceVersion: "end", Annotations: map[string]string{"k8s.io/initial-events-end": "true"}}}})
++	send(tr, g2, "next", 15)
++	assert(t, tr, 2)
++}
++func TestPagedSnapshotAndConflict(t *testing.T) {
++	tr := New()
++	snap(tr, "old", 10)
++	g := stream(tr, "old")
++	send(tr, g, "one", 11)
++	assert(t, tr, 1)
++	g = tr.listGeneration(false)
++	tr.listPage(g, &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: "new", Continue: "page"}, Items: []core.Pod{*pod("new-pod", 14)}}, nil)
++	assert(t, tr, 1)
++	tr.listPage(tr.listGeneration(true), &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: "new"}}, nil)
++	g = stream(tr, "new")
++	send(tr, g, "next", 15)
++	assert(t, tr, 2)
++	send(tr, g, "next", 16)
++	send(tr, g, "another", 17)
++	assert(t, tr, 2)
++}
++func TestRealInformerUsesExistingStream(t *testing.T) {
++	tr := New()
++	w := watch.NewRaceFreeFake()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	ready := make(chan struct{}, 1)
++	listCalls, watchCalls := 0, 0
++	lw := &cache.ListWatch{
++		ListWithContextFunc: func(context.Context, meta.ListOptions) (runtime.Object, error) {
++			listCalls++
++			return &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: "list"}, Items: []core.Pod{*pod("base", 4)}}, nil
++		},
++		WatchFuncWithContext: func(_ context.Context, o meta.ListOptions) (watch.Interface, error) {
++			watchCalls++
++			if o.ResourceVersion != "list" {
++				t.Errorf("unexpected resume RV %q", o.ResourceVersion)
++			}
++			ready <- struct{}{}
++			return w, nil
++		},
++	}
++	inf := cache.NewSharedIndexInformer(tr.Wrap(lw), &core.Pod{}, 0, cache.Indexers{})
++	events := make(chan struct{}, 5)
++	_, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: func(any) { events <- struct{}{} }, UpdateFunc: func(any, any) { events <- struct{}{} }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() { inf.RunWithContext(ctx); close(done) }()
++	defer func() {
++		cancel()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			t.Error("informer failed to stop")
++		}
++	}()
++	select {
++	case <-ready:
++	case <-time.After(5 * time.Second):
++		t.Fatal("watch failed")
++	}
++	select {
++	case <-events:
++	case <-time.After(5 * time.Second):
++		t.Fatal("baseline failed")
++	}
++	assert(t, tr, 0)
++	w.Modify(pod("ack", 5))
++	select {
++	case <-events:
++	case <-time.After(5 * time.Second):
++		t.Fatal("watch failed")
++	}
++	assert(t, tr, 1)
++	obj, ok, err := inf.GetStore().GetByKey("test/pod")
++	if err != nil || !ok || obj.(*core.Pod).Status.ContainerStatuses[0].RestartCount != 5 {
++		t.Fatal("original informer path altered")
++	}
++	cancel()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("shutdown failed")
++	}
++	if listCalls != 1 || watchCalls != 1 {
++		t.Fatalf("unexpected underlying acquisitions %d/%d", listCalls, watchCalls)
++	}
++}
++
++func TestRealWatchListUsesExistingStream(t *testing.T) {
++	tr := New()
++	w, nextWatch := watch.NewRaceFreeFake(), watch.NewRaceFreeFake()
++	watchCount := 0
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	ready := make(chan struct{}, 1)
++	lw := &cache.ListWatch{
++		ListWithContextFunc: func(context.Context, meta.ListOptions) (runtime.Object, error) {
++			t.Error("unexpected fallback LIST")
++			return &core.PodList{}, nil
++		},
++		WatchFuncWithContext: func(_ context.Context, o meta.ListOptions) (watch.Interface, error) {
++			if o.SendInitialEvents == nil || !*o.SendInitialEvents {
++				t.Error("watch-list not preserved")
++			}
++			watchCount++
++			ready <- struct{}{}
++			if watchCount == 1 {
++				return w, nil
++			}
++			return nextWatch, nil
++		},
++	}
++	inf := cache.NewSharedIndexInformer(tr.Wrap(lw), &core.Pod{}, 0, cache.Indexers{})
++	events := make(chan struct{}, 5)
++	_, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: func(any) { events <- struct{}{} }, UpdateFunc: func(any, any) { events <- struct{}{} }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() { inf.RunWithContext(ctx); close(done) }()
++	defer func() {
++		cancel()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			t.Error("informer failed to stop")
++		}
++	}()
++	select {
++	case <-ready:
++	case <-time.After(5 * time.Second):
++		t.Fatal("watch failed")
++	}
++	w.Add(pod("initial", 13))
++	w.Action(watch.Bookmark, &core.Pod{ObjectMeta: meta.ObjectMeta{ResourceVersion: "end", Annotations: map[string]string{"k8s.io/initial-events-end": "true"}}})
++	select {
++	case <-events:
++	case <-time.After(5 * time.Second):
++		t.Fatal("baseline failed")
++	}
++	assert(t, tr, 0)
++	w.Modify(pod("next", 14))
++	select {
++	case <-events:
++	case <-time.After(5 * time.Second):
++		t.Fatal("watch failed")
++	}
++	assert(t, tr, 1)
++	w.Error(&meta.Status{Status: meta.StatusFailure, Reason: meta.StatusReasonExpired, Code: 410})
++	w.Stop()
++	select {
++	case <-ready:
++	case <-time.After(5 * time.Second):
++		t.Fatal("replacement watch failed")
++	}
++	nextWatch.Add(pod("replacement", 20))
++	nextWatch.Action(watch.Bookmark, &core.Pod{ObjectMeta: meta.ObjectMeta{ResourceVersion: "next-end", Annotations: map[string]string{"k8s.io/initial-events-end": "true"}}})
++	select {
++	case <-events:
++	case <-time.After(5 * time.Second):
++		t.Fatal("replacement snapshot failed")
++	}
++	assert(t, tr, 1)
++	nextWatch.Modify(pod("second", 21))
++	select {
++	case <-events:
++	case <-time.After(5 * time.Second):
++		t.Fatal("replacement update failed")
++	}
++	assert(t, tr, 2)
++}
++
++func TestRealExpiredRelist(t *testing.T) {
++	tr := New()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	first, second := watch.NewRaceFreeFake(), watch.NewRaceFreeFake()
++	var lists, watches int
++	requests := make(chan string, 8)
++	lw := &cache.ListWatch{
++		ListWithContextFunc: func(_ context.Context, _ meta.ListOptions) (runtime.Object, error) {
++			lists++
++			if lists == 1 {
++				return &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: "100"}, Items: []core.Pod{*pod("100", 10)}}, nil
++			}
++			return &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: "200"}, Items: []core.Pod{*pod("200", 13)}}, nil
++		},
++		WatchFuncWithContext: func(_ context.Context, o meta.ListOptions) (watch.Interface, error) {
++			watches++
++			requests <- o.ResourceVersion
++			if watches == 1 {
++				return first, nil
++			}
++			return second, nil
++		},
++	}
++	inf := cache.NewSharedIndexInformer(tr.Wrap(lw), &core.Pod{}, 0, cache.Indexers{})
++	events := make(chan int32, 8)
++	_, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: func(o any) { events <- o.(*core.Pod).Status.ContainerStatuses[0].RestartCount }, UpdateFunc: func(_, o any) { events <- o.(*core.Pod).Status.ContainerStatuses[0].RestartCount }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() { inf.RunWithContext(ctx); close(done) }()
++	defer func() {
++		cancel()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			t.Error("informer failed to stop")
++		}
++	}()
++	takeCount := func(n int32) {
++		t.Helper()
++		select {
++		case c := <-events:
++			if c != n {
++				t.Fatalf("expected %d got %d", n, c)
++			}
++		case <-time.After(5 * time.Second):
++			t.Fatal("no informer event")
++		}
++	}
++	takeWatch := func(rv string) {
++		t.Helper()
++		select {
++		case got := <-requests:
++			if got != rv {
++				t.Fatalf("expected watch %s got %s", rv, got)
++			}
++		case <-time.After(5 * time.Second):
++			t.Fatal("no watch")
++		}
++	}
++	takeCount(10)
++	takeWatch("100")
++	assert(t, tr, 0)
++	first.Error(&meta.Status{Status: meta.StatusFailure, Reason: meta.StatusReasonExpired, Code: 410})
++	first.Stop()
++	takeCount(13)
++	takeWatch("200")
++	assert(t, tr, 0)
++	second.Modify(pod("201", 14))
++	takeCount(14)
++	assert(t, tr, 1)
++}
++
++func TestCoverageAndRetiredIdentity(t *testing.T) {
++	tr := New()
++	if c := tr.Coverage(); !c.WindowUnknown || c.StreamActive {
++		t.Fatalf("invalid initial coverage %+v", c)
++	}
++	snap(tr, "base", 4)
++	g := stream(tr, "base")
++	send(tr, g, "next", 5)
++	assert(t, tr, 1)
++	if c := tr.Coverage(); !c.SnapshotEstablished || !c.StreamActive || !c.WindowUnknown {
++		t.Fatalf("invalid active coverage %+v", c)
++	}
++	g = tr.startSnapshot()
++	tr.listPage(g, &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: "empty"}}, nil)
++	assert(t, tr, 1)
++	g = stream(tr, "empty")
++	send(tr, g, "reappear", 9)
++	assert(t, tr, 1)
++	missing := pod("missing-rv", 20)
++	missing.ResourceVersion = ""
++	tr.event(g, watch.Event{Type: watch.Modified, Object: missing})
++	if c := tr.Coverage(); !c.Truncated || !c.WindowUnknown || c.StreamActive {
++		t.Fatalf("invalid exhausted coverage %+v", c)
++	}
++	send(tr, g, "after-unknown", 22)
++	assert(t, tr, 1)
++}
++
++// Exercise the actual decorator and forwarding path. Late raw input remains
++// forwarded for the existing reflector, but it must not resurrect accounting.
++func TestFailedInitialWatchFencesLateEvents(t *testing.T) {
++	tr := New()
++	snap(tr, "prior", 4)
++	g := stream(tr, "prior")
++	send(tr, g, "prior-next", 5)
++	assert(t, tr, 1)
++	w := watch.NewRaceFreeFake()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	lw := &cache.ListWatch{WatchFuncWithContext: func(context.Context, meta.ListOptions) (watch.Interface, error) { return w, nil }}
++	yes := true
++	wrapped, err := tr.Wrap(lw).WatchWithContext(ctx, meta.ListOptions{SendInitialEvents: &yes})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer wrapped.Stop()
++	recv := func() watch.Event {
++		t.Helper()
++		select {
++		case e, ok := <-wrapped.ResultChan():
++			if !ok {
++				t.Fatal("closed early")
++			}
++			return e
++		case <-time.After(5 * time.Second):
++			t.Fatal("event was not forwarded")
++			return watch.Event{}
++		}
++	}
++	w.Add(pod("initial", 10))
++	recv()
++	if c := tr.Coverage(); c.SnapshotEstablished || c.StreamActive {
++		t.Error("watch-list counted before end marker")
++	}
++	w.Error(&meta.Status{Status: meta.StatusFailure, Reason: meta.StatusReasonExpired, Code: 410})
++	recv()
++	w.Add(pod("late", 20))
++	recv()
++	w.Action(watch.Bookmark, &core.Pod{ObjectMeta: meta.ObjectMeta{ResourceVersion: "late-end", Annotations: map[string]string{"k8s.io/initial-events-end": "true"}}})
++	recv()
++	w.Modify(pod("late-modified", 21))
++	recv()
++	if c := tr.Coverage(); c.SnapshotEstablished || c.StreamActive || !c.WindowUnknown {
++		t.Fatalf("failed initial snapshot became authoritative: %+v", c)
++	}
++	assert(t, tr, 1)
++	wrapped.Stop()
++	snap(tr, "replacement", 30)
++	g = stream(tr, "replacement")
++	send(tr, g, "replacement-next", 31)
++	assert(t, tr, 2)
++}
++
++func TestStreamActiveRequiresOpenWatch(t *testing.T) {
++	tr := New()
++	snap(tr, "list", 4)
++	if c := tr.Coverage(); !c.SnapshotEstablished || c.StreamActive || !c.WindowUnknown {
++		t.Errorf("completed LIST misrepresented active watch: %+v", c)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	entered, release := make(chan struct{}), make(chan struct{})
++	w := watch.NewRaceFreeFake()
++	lw := &cache.ListWatch{WatchFuncWithContext: func(context.Context, meta.ListOptions) (watch.Interface, error) {
++		close(entered)
++		<-release
++		return w, nil
++	}}
++	type opened struct {
++		watch.Interface
++		err error
++	}
++	result := make(chan opened, 1)
++	go func() {
++		v, e := tr.Wrap(lw).WatchWithContext(ctx, meta.ListOptions{ResourceVersion: "list"})
++		result <- opened{v, e}
++	}()
++	select {
++	case <-entered:
++	case <-time.After(5 * time.Second):
++		t.Fatal("did not enter open")
++	}
++	// Always release the blocked call even if the assertion fails.
++	if c := tr.Coverage(); c.StreamActive {
++		t.Error("watch reported active while underlying open blocked")
++	}
++	close(release)
++	var v opened
++	select {
++	case v = <-result:
++	case <-time.After(5 * time.Second):
++		t.Fatal("open failed")
++	}
++	if v.err != nil {
++		t.Fatal(v.err)
++	}
++	defer v.Stop()
++	if c := tr.Coverage(); !c.StreamActive || !c.SnapshotEstablished {
++		t.Fatalf("successful watch not active: %+v", c)
++	}
++	w.Modify(pod("after-open", 5))
++	select {
++	case <-v.ResultChan():
++	case <-time.After(5 * time.Second):
++		t.Fatal("missing update")
++	}
++	assert(t, tr, 1)
++	v.Stop()
++	select {
++	case _, ok := <-v.ResultChan():
++		if ok {
++			t.Fatal("unexpected event")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("stop failed")
++	}
++	if c := tr.Coverage(); c.StreamActive || !c.SnapshotEstablished {
++		t.Fatalf("normal stop bad coverage: %+v", c)
++	}
++
++	reconnected := watch.NewRaceFreeFake()
++	reopen := &cache.ListWatch{WatchFuncWithContext: func(context.Context, meta.ListOptions) (watch.Interface, error) { return reconnected, nil }}
++	resumed, err := tr.Wrap(reopen).WatchWithContext(ctx, meta.ListOptions{ResourceVersion: "after-open"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resumed.Stop()
++	if c := tr.Coverage(); !c.StreamActive || !c.SnapshotEstablished || !c.WindowUnknown {
++		t.Fatalf("exact resume failed: %+v", c)
++	}
++	reconnected.Modify(pod("after-reconnect", 6))
++	select {
++	case <-resumed.ResultChan():
++	case <-time.After(5 * time.Second):
++		t.Fatal("resume update missing")
++	}
++	assert(t, tr, 2)
++	resumed.Stop()
++	select {
++	case _, ok := <-resumed.ResultChan():
++		if ok {
++			t.Fatal("unexpected resumed event")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("resume stop failed")
++	}
++	fail := &cache.ListWatch{WatchFuncWithContext: func(context.Context, meta.ListOptions) (watch.Interface, error) { return nil, context.Canceled }}
++	if _, err := tr.Wrap(fail).WatchWithContext(ctx, meta.ListOptions{ResourceVersion: "after-reconnect"}); err == nil {
++		t.Fatal("missing open failure")
++	}
++	if c := tr.Coverage(); c.StreamActive || c.SnapshotEstablished || !c.WindowUnknown {
++		t.Fatalf("failed open bad coverage: %+v", c)
++	}
++	snap(tr, "recovered", 7)
++	g := stream(tr, "recovered")
++	send(tr, g, "next", 8)
++	assert(t, tr, 3)
++}
+--- /dev/null
++++ b/internal/restartobserver/metrics.go
+@@ -0,0 +1,200 @@
++// Inert adapter only: no Collector factory, config, network or metric registration.
++package restartobserver
++
++import (
++	"fmt"
++	"math"
++	"sort"
++	"time"
++)
++
++const bucketSeconds int64 = 30
++
++// Ownership is a fixture-supplied admission receipt, not a distributed lease.
++// A producer may emit for buckets (After, Through], aligned on the same UTC grid.
++type Ownership struct {
++	Cluster, Epoch string
++	After, Through int64
++}
++
++func ValidateOwnership(owners []Ownership) error {
++	for i, a := range owners {
++		if a.Cluster == "" || a.Epoch == "" || a.After%bucketSeconds != 0 || a.Through%bucketSeconds != 0 || a.After >= a.Through {
++			return fmt.Errorf("invalid ownership")
++		}
++		for _, b := range owners[:i] {
++			if a.Cluster == b.Cluster && (a.Epoch == b.Epoch || (a.After < b.Through && b.After < a.Through)) {
++				return fmt.Errorf("overlapping or reused ownership")
++			}
++		}
++	}
++	return nil
++}
++
++type MetricIdentity struct{ Cluster, Epoch, Namespace, Pod, UID, Container string }
++type Sample struct {
++	Identity MetricIdentity
++	Bucket   int64
++	Delta    uint64
++	Unknown  bool
++}
++type Batch struct {
++	Cluster, Epoch string
++	Bucket         int64
++	Coverage       Coverage
++	Samples        []Sample
++}
++
++type labeledReading struct {
++	Identity MetricIdentity
++	Reading  Reading
++}
++
++// Called under the exact existing Tracker lock at the accepted PodStatus transition.
++// A positive observation is assigned to (bucket-30s,bucket], independent of export.
++func (t *Tracker) recordMetricIncrement(k Key, n uint64) {
++	if !t.metricAdapterBound || n == 0 || t.metricInvalid {
++		return
++	}
++	at := t.metricClock()
++	bucket := at.Unix()
++	if rem := bucket % bucketSeconds; rem != 0 {
++		if rem < 0 {
++			bucket -= rem
++		} else {
++			bucket += bucketSeconds - rem
++		}
++	} else if at.Nanosecond() != 0 {
++		bucket += bucketSeconds
++	}
++	if (!t.metricLastEvent.IsZero() && at.Before(t.metricLastEvent)) || bucket <= t.metricClosed {
++		t.metricInvalid = true
++		return
++	}
++	t.metricLastEvent = at
++	group := t.metricBuckets[bucket]
++	if group == nil {
++		group = map[Key]uint64{}
++		t.metricBuckets[bucket] = group
++	}
++	if old, ok := group[k]; !ok {
++		if t.metricPoints >= maxVersions {
++			t.metricInvalid = true
++			return
++		}
++		t.metricPoints++
++	} else if old > math.MaxUint64-n {
++		t.metricInvalid = true
++		return
++	}
++	group[k] += n
++}
++
++type MetricAdapter struct {
++	owner    Ownership
++	tracker  *Tracker
++	previous map[Key]labeledReading
++	last     *Batch
++}
++
++func NewMetricAdapter(tr *Tracker, owners []Ownership, selected Ownership, clock func() time.Time) (*MetricAdapter, error) {
++	if tr == nil || clock == nil {
++		return nil, fmt.Errorf("missing tracker")
++	}
++	if err := ValidateOwnership(owners); err != nil {
++		return nil, err
++	}
++	found := false
++	for _, o := range owners {
++		if o == selected {
++			found = true
++		}
++	}
++	if !found {
++		return nil, fmt.Errorf("unadmitted producer")
++	}
++	tr.mu.Lock()
++	defer tr.mu.Unlock()
++	if tr.metricAdapterBound {
++		return nil, fmt.Errorf("tracker already bound to metric adapter")
++	}
++	for _, v := range tr.current {
++		if v.Observed != 0 {
++			return nil, fmt.Errorf("tracker has un-timestamped positive history")
++		}
++	}
++	tr.metricAdapterBound = true
++	tr.metricClock = clock
++	tr.metricBuckets = map[int64]map[Key]uint64{}
++	tr.metricClosed = selected.After
++	return &MetricAdapter{owner: selected, tracker: tr, previous: map[Key]labeledReading{}}, nil
++}
++
++func clone(b Batch) Batch { b.Samples = append([]Sample(nil), b.Samples...); return b }
++
++// Calls are serialized by the existing metric scrape. Drain all consecutive
++// closed buckets; no gap can move an earlier positive into a later window.
++// A retry must reuse the originally encoded immutable batch. A clock reversal,
++// late event for closed bucket or bounded ledger overflow holds this inert path.
++func (a *MetricAdapter) Collect(bucket int64) (Batch, error) {
++	if bucket%bucketSeconds != 0 || bucket <= a.owner.After || bucket > a.owner.Through {
++		return Batch{}, fmt.Errorf("bucket outside ownership")
++	}
++	if a.last != nil && bucket == a.last.Bucket {
++		return clone(*a.last), nil
++	}
++	t := a.tracker
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.metricInvalid {
++		return Batch{}, fmt.Errorf("source bucket coverage invalid")
++	}
++	if bucket != t.metricClosed+bucketSeconds {
++		return Batch{}, fmt.Errorf("drain prior closed bucket first")
++	}
++	if !t.metricClock().After(time.Unix(bucket, 0)) {
++		return Batch{}, fmt.Errorf("bucket still open")
++	}
++	coverage := Coverage{SnapshotEstablished: t.baseline, StreamActive: t.active, Truncated: t.limited, WindowUnknown: true}
++	batch := Batch{Cluster: a.owner.Cluster, Epoch: a.owner.Epoch, Bucket: bucket, Coverage: coverage}
++	next := make(map[Key]labeledReading, len(t.current))
++	group := t.metricBuckets[bucket]
++	for k, v := range t.current {
++		id := MetricIdentity{a.owner.Cluster, a.owner.Epoch, v.namespace, v.pod, k.UID, k.Container}
++		prev, exists := a.previous[k]
++		if id.UID == "" || id.Container == "" || id.Namespace == "" || id.Pod == "" {
++			return Batch{}, fmt.Errorf("unknown stable identity")
++		}
++		if exists && prev.Identity != id {
++			return Batch{}, fmt.Errorf("unexpected identity change")
++		}
++		if delta, ok := group[k]; ok && delta > v.Observed {
++			return Batch{}, fmt.Errorf("inconsistent observed count")
++		}
++		batch.Samples = append(batch.Samples, Sample{id, bucket, group[k], true})
++		next[k] = labeledReading{id, v.Reading}
++	}
++	for k := range a.previous {
++		if _, ok := next[k]; !ok {
++			return Batch{}, fmt.Errorf("unexplained identity disappearance")
++		}
++	}
++	for k := range group {
++		if _, ok := next[k]; !ok {
++			return Batch{}, fmt.Errorf("increment identity unavailable")
++		}
++	}
++	sort.Slice(batch.Samples, func(i, j int) bool {
++		x, y := batch.Samples[i].Identity, batch.Samples[j].Identity
++		if x.UID != y.UID {
++			return x.UID < y.UID
++		}
++		return x.Container < y.Container
++	})
++	t.metricPoints -= len(group)
++	delete(t.metricBuckets, bucket)
++	t.metricClosed = bucket
++	a.previous = next
++	a.last = &batch
++	return clone(batch), nil
++}
+--- /dev/null
++++ b/internal/restartobserver/metrics_test.go
+@@ -0,0 +1,268 @@
++package restartobserver
++
++import (
++	"encoding/json"
++	"fmt"
++	core "k8s.io/api/core/v1"
++	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/apimachinery/pkg/watch"
++	"os"
++	"reflect"
++	"testing"
++	"time"
++)
++
++func metricPod(name, uid, rv string, c int32) *core.Pod {
++	return &core.Pod{ObjectMeta: meta.ObjectMeta{Name: name, Namespace: "synthetic", UID: types.UID(uid), ResourceVersion: rv}, Status: core.PodStatus{ContainerStatuses: []core.ContainerStatus{{Name: "operator", RestartCount: c}}}}
++}
++
++// Kubernetes UID is supplied by the actual pinned API object, no inference.
++func metricSnap(tr *Tracker, p *core.Pod) {
++	g := tr.startSnapshot()
++	tr.listPage(g, &core.PodList{ListMeta: meta.ListMeta{ResourceVersion: p.ResourceVersion}, Items: []core.Pod{*p}}, nil)
++}
++func metricWatch(tr *Tracker, rv string) uint64 {
++	g := tr.startWatch(meta.ListOptions{ResourceVersion: rv})
++	tr.openWatch(g)
++	return g
++}
++
++var testClocks = map[*Tracker]*time.Time{}
++
++func testTime(tr *Tracker, at int64, nsec int64) { *testClocks[tr] = time.Unix(at, nsec) }
++func metricEvent(tr *Tracker, g uint64, at int64, p *core.Pod) {
++	testTime(tr, at, 0)
++	tr.event(g, watch.Event{Type: watch.Modified, Object: p})
++}
++func mustCollect(t *testing.T, a *MetricAdapter, at int64) Batch {
++	t.Helper()
++	if !testClocks[a.tracker].After(time.Unix(at, 0)) {
++		testTime(a.tracker, at, 1)
++	}
++	b, e := a.Collect(at)
++	if e != nil {
++		t.Fatal(e)
++	}
++	if !b.Coverage.WindowUnknown {
++		t.Fatal("false completeness")
++	}
++	return b
++}
++func mustAdapter(t *testing.T, tr *Tracker, owners []Ownership, o Ownership) *MetricAdapter {
++	t.Helper()
++	now := time.Unix(o.After, 0)
++	testClocks[tr] = &now
++	a, e := NewMetricAdapter(tr, owners, o, func() time.Time { return now })
++	if e != nil {
++		t.Fatal(e)
++	}
++	return a
++}
++func getDelta(t *testing.T, b Batch, uid string, want uint64) {
++	t.Helper()
++	for _, s := range b.Samples {
++		if s.Identity.UID == uid {
++			if s.Delta != want || !s.Unknown || s.Identity.Namespace != "synthetic" {
++				t.Fatalf("bad sample %+v want %d", s, want)
++			}
++			return
++		}
++	}
++	t.Fatal("missing sample", uid)
++}
++
++func TestMetricAdapterCases(t *testing.T) {
++	o := Ownership{"fixture", "epoch-1", -60, 2400}
++	tr := New()
++	metricSnap(tr, metricPod("single", "uid", "z", 4))
++	g := metricWatch(tr, "z")
++	a := mustAdapter(t, tr, []Ownership{o}, o)
++	first := mustCollect(t, a, -30)
++	getDelta(t, first, "uid", 0)
++	metricEvent(tr, g, 0, metricPod("single", "uid", "a", 5))
++	one := mustCollect(t, a, 0)
++	getDelta(t, one, "uid", 1)
++	metricEvent(tr, g, 1, metricPod("single", "uid", "a", 5))
++	retry := mustCollect(t, a, 0)
++	if !reflect.DeepEqual(one, retry) {
++		t.Fatal("same bucket changed")
++	}
++	retry.Samples[0].Delta = 99
++	getDelta(t, mustCollect(t, a, 0), "uid", 1)
++	metricEvent(tr, g, 30, metricPod("single", "uid", "reset", 0))
++	getDelta(t, mustCollect(t, a, 30), "uid", 0)
++	metricEvent(tr, g, 60, metricPod("single", "uid", "next", 3))
++	getDelta(t, mustCollect(t, a, 60), "uid", 3)
++	tr.event(g, watch.Event{Type: watch.Error, Object: &meta.Status{Code: 410}})
++	gap := mustCollect(t, a, 90)
++	getDelta(t, gap, "uid", 0)
++	if gap.Coverage.StreamActive {
++		t.Fatal("expired stream stays active")
++	}
++	metricSnap(tr, metricPod("single", "uid", "new-list", 90))
++	g = metricWatch(tr, "new-list")
++	getDelta(t, mustCollect(t, a, 120), "uid", 0)
++	metricEvent(tr, g, 150, metricPod("single", "uid", "new-inc", 91))
++	getDelta(t, mustCollect(t, a, 150), "uid", 1)
++	if _, err := a.Collect(120); err == nil {
++		t.Fatal("backward bucket admitted")
++	}
++}
++func TestMetricAdapterFirstAndOwnership(t *testing.T) {
++	o := Ownership{"fixture", "one", -90, 30}
++	next := Ownership{"fixture", "two", 30, 2400}
++	tr := New()
++	a := mustAdapter(t, tr, []Ownership{o, next}, o)
++	if _, err := NewMetricAdapter(tr, []Ownership{o, next}, next, time.Now); err == nil {
++		t.Fatal("same tracker re-bound to a later epoch")
++	}
++	if _, err := NewMetricAdapter(tr, []Ownership{o, next}, o, time.Now); err == nil {
++		t.Fatal("same tracker re-bound and counter re-seeded")
++	}
++	if b := mustCollect(t, a, -60); len(b.Samples) != 0 || b.Coverage.SnapshotEstablished {
++		t.Fatal("unobserved source emitted a count")
++	}
++	metricSnap(tr, metricPod("first", "uid", "list", 4))
++	g := metricWatch(tr, "list")
++	metricEvent(tr, g, 0, metricPod("first", "uid", "later", 7))
++	getDelta(t, mustCollect(t, a, -30), "uid", 0)
++	getDelta(t, mustCollect(t, a, 0), "uid", 3)
++	if _, err := a.Collect(60); err == nil {
++		t.Fatal("old observer after handover")
++	}
++	if _, err := NewMetricAdapter(New(), []Ownership{o, {"fixture", "overlap", 0, 60}}, o, time.Now); err == nil {
++		t.Fatal("overlapping producer admitted")
++	}
++	if _, err := NewMetricAdapter(New(), []Ownership{o, next}, Ownership{"fixture", "foreign", 30, 2400}, time.Now); err == nil {
++		t.Fatal("foreign producer admitted")
++	}
++}
++func TestMetricAdapterDelayedDrainAndClock(t *testing.T) {
++	o := Ownership{"delayed", "epoch", -60, 2400}
++	tr := New()
++	metricSnap(tr, metricPod("delayed", "uid", "base", 4))
++	g := metricWatch(tr, "base")
++	a := mustAdapter(t, tr, []Ownership{o}, o)
++	getDelta(t, mustCollect(t, a, -30), "uid", 0)
++	metricEvent(tr, g, 0, metricPod("delayed", "uid", "a", 5))
++	metricEvent(tr, g, 30, metricPod("delayed", "uid", "b", 6))
++	metricEvent(tr, g, 60, metricPod("delayed", "uid", "c", 7))
++	testTime(tr, 90, 1)
++	if _, err := a.Collect(90); err == nil {
++		t.Fatal("skip over earlier buckets allowed")
++	}
++	for _, at := range []int64{0, 30, 60} {
++		getDelta(t, mustCollect(t, a, at), "uid", 1)
++	}
++	getDelta(t, mustCollect(t, a, 90), "uid", 0)
++	metricEvent(tr, g, 60, metricPod("delayed", "uid", "backward", 8))
++	testTime(tr, 120, 1)
++	if _, err := a.Collect(120); err == nil {
++		t.Fatal("clock reversal/closed bucket admitted")
++	}
++	if v := tr.Read()[Key{"uid", "operator"}]; v.Observed != 4 {
++		t.Fatal("raw observer changed")
++	}
++}
++
++func TestMetricAdapterFixtures(t *testing.T) {
++	var batches []Batch
++	type event struct {
++		at    int64
++		count int32
++		reset bool
++	}
++	scenario := func(name, uid string, initial int32, events []event) {
++		o := Ownership{name, name + "-epoch", -90, 2400}
++		tr := New()
++		metricSnap(tr, metricPod(name, uid, "start", initial))
++		g := metricWatch(tr, "start")
++		a := mustAdapter(t, tr, []Ownership{o}, o)
++		for at := int64(-60); at <= 2400; at += 30 {
++			for i, e := range events {
++				if e.at == at {
++					p := metricPod(name, uid, fmt.Sprint(i), e.count)
++					if e.reset {
++						tr.event(g, watch.Event{Type: watch.Error, Object: &meta.Status{Code: 410}})
++						metricSnap(tr, p)
++						g = metricWatch(tr, p.ResourceVersion)
++					} else {
++						metricEvent(tr, g, at, p)
++					}
++				}
++			}
++			batches = append(batches, mustCollect(t, a, at))
++		}
++	}
++	scenario("single", "single-uid", 4, []event{{0, 5, false}})
++	scenario("burst", "burst-uid", 4, []event{{0, 5, false}, {30, 6, false}, {60, 7, false}})
++	scenario("reset", "reset-uid", 10, []event{{0, 0, false}, {30, 1, false}, {60, 3, false}})
++	scenario("relist", "relist-uid", 4, []event{{0, 5, false}, {30, 40, true}, {60, 42, false}})
++	scenario("first", "first-uid", 50, nil)
++	// delayed collection drains original acquisition buckets; none moved to +90.
++	delayed := Ownership{"delayed", "delayed-epoch", -60, 2400}
++	dt := New()
++	metricSnap(dt, metricPod("delayed", "delayed-uid", "start", 4))
++	dg := metricWatch(dt, "start")
++	da := mustAdapter(t, dt, []Ownership{delayed}, delayed)
++	batches = append(batches, mustCollect(t, da, -30))
++	for i, at := range []int64{0, 30, 60} {
++		metricEvent(dt, dg, at, metricPod("delayed", "delayed-uid", fmt.Sprint(i), int32(5+i)))
++	}
++	testTime(dt, 90, 1)
++	for at := int64(0); at <= 2400; at += 30 {
++		batches = append(batches, mustCollect(t, da, at))
++	}
++
++	// Same displayed pod name across UIDs; two witnessed increments per UID.
++	replacement := Ownership{"replacement", "replacement-epoch", -90, 2400}
++	repl := New()
++	metricSnap(repl, metricPod("replacement", "old-uid", "start", 4))
++	rg := metricWatch(repl, "start")
++	ra := mustAdapter(t, repl, []Ownership{replacement}, replacement)
++	for at := int64(-60); at <= 2400; at += 30 {
++		if at == 0 {
++			metricEvent(repl, rg, 0, metricPod("replacement", "old-uid", "inc-old", 6))
++		}
++		if at == 30 {
++			repl.event(rg, watch.Event{Type: watch.Deleted, Object: metricPod("replacement", "old-uid", "delete-old", 6)})
++			repl.event(rg, watch.Event{Type: watch.Added, Object: metricPod("replacement", "new-uid", "new-baseline", 9)})
++		}
++		if at == 60 {
++			metricEvent(repl, rg, 60, metricPod("replacement", "new-uid", "inc-new", 11))
++		}
++		batches = append(batches, mustCollect(t, ra, at))
++	}
++	// Same stable identity in adjacent nonoverlapping ownership intervals.
++	old := Ownership{"fixture", "rolling-old", -60, 30}
++	next := Ownership{"fixture", "rolling-new", 30, 2400}
++	owners := []Ownership{old, next}
++	tr := New()
++	metricSnap(tr, metricPod("rolling", "rolling-uid", "start", 4))
++	g := metricWatch(tr, "start")
++	a := mustAdapter(t, tr, owners, old)
++	batches = append(batches, mustCollect(t, a, -30))
++	metricEvent(tr, g, 0, metricPod("rolling", "rolling-uid", "inc", 5))
++	batches = append(batches, mustCollect(t, a, 0), mustCollect(t, a, 30))
++	tr = New()
++	metricSnap(tr, metricPod("rolling", "rolling-uid", "new", 5))
++	g = metricWatch(tr, "new")
++	a = mustAdapter(t, tr, owners, next)
++	for at := int64(60); at <= 2400; at += 30 {
++		if at == 60 {
++			metricEvent(tr, g, 60, metricPod("rolling", "rolling-uid", "inc2", 7))
++		}
++		batches = append(batches, mustCollect(t, a, at))
++	}
++	if path := os.Getenv("RESTART_FIXTURE_BATCHES"); path != "" {
++		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++		if e != nil {
++			t.Fatal(e)
++		}
++		defer f.Close()
++		if e = json.NewEncoder(f).Encode(batches); e != nil {
++			t.Fatal(e)
++		}
++	}
++}
+--- /dev/null
++++ b/internal/restartobserver/otlp.go
+@@ -0,0 +1,75 @@
++package restartobserver
++
++import (
++	"fmt"
++	"math"
++	"time"
++
++	"go.opentelemetry.io/collector/pdata/pcommon"
++	"go.opentelemetry.io/collector/pdata/pmetric"
++)
++
++const (
++	observedMetric        = "voximo_k8s_restart_observed_delta"
++	identityUnknownMetric = "voximo_k8s_restart_identity_unknown"
++	windowUnknownMetric   = "voximo_k8s_restart_window_unknown"
++)
++
++// EncodeBatch is deliberately not called by ordinary receiver construction.
++// Stable identity lives on data points, not resource attributes consumed by
++// k8sattributes. No changing container, pod labels, or collector instance ID
++// is attached by this encoder. The actual configured processor chain remains
++// subject to transport verification before any export is enabled.
++func EncodeBatch(batch Batch) (pmetric.Metrics, error) {
++	out := pmetric.NewMetrics()
++	if batch.Cluster == "" || batch.Epoch == "" || batch.Bucket <= 0 ||
++		batch.Bucket%bucketSeconds != 0 || batch.Bucket > math.MaxInt64/int64(time.Second) ||
++		!batch.Coverage.WindowUnknown {
++		return out, fmt.Errorf("invalid restart metric batch or coverage")
++	}
++	ts := pcommon.NewTimestampFromTime(time.Unix(batch.Bucket, 0).UTC())
++	sm := out.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
++	sm.Scope().SetName("voximo.restartobserver")
++	add := func(name string) pmetric.NumberDataPointSlice {
++		m := sm.Metrics().AppendEmpty()
++		m.SetName(name)
++		return m.SetEmptyGauge().DataPoints()
++	}
++	deltas := add(observedMetric)
++	unknowns := add(identityUnknownMetric)
++	windows := add(windowUnknownMetric)
++	seen := map[MetricIdentity]struct{}{}
++	for _, sample := range batch.Samples {
++		id := sample.Identity
++		if sample.Bucket != batch.Bucket || !sample.Unknown || sample.Delta > math.MaxInt64 ||
++			id.Cluster != batch.Cluster || id.Epoch != batch.Epoch || id.UID == "" ||
++			id.Namespace == "" || id.Pod == "" || id.Container == "" {
++			return pmetric.NewMetrics(), fmt.Errorf("invalid restart metric identity or delta")
++		}
++		if _, ok := seen[id]; ok {
++			return pmetric.NewMetrics(), fmt.Errorf("duplicate restart metric identity")
++		}
++		seen[id] = struct{}{}
++		for _, series := range []struct {
++			points pmetric.NumberDataPointSlice
++			value  int64
++		}{{deltas, int64(sample.Delta)}, {unknowns, 1}} {
++			dp := series.points.AppendEmpty()
++			dp.SetTimestamp(ts)
++			dp.SetIntValue(series.value)
++			attrs := dp.Attributes()
++			attrs.PutStr("cluster_uid", id.Cluster)
++			attrs.PutStr("observer_epoch", id.Epoch)
++			attrs.PutStr("k8s_namespace_name", id.Namespace)
++			attrs.PutStr("k8s_pod_name", id.Pod)
++			attrs.PutStr("k8s_pod_uid", id.UID)
++			attrs.PutStr("k8s_container_name", id.Container)
++		}
++	}
++	window := windows.AppendEmpty()
++	window.SetTimestamp(ts)
++	window.SetIntValue(1)
++	window.Attributes().PutStr("cluster_uid", batch.Cluster)
++	window.Attributes().PutStr("observer_epoch", batch.Epoch)
++	return out, nil
++}
+--- /dev/null
++++ b/internal/restartobserver/otlp_test.go
+@@ -0,0 +1,125 @@
++package restartobserver
++
++import (
++	"bytes"
++	"math"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"go.opentelemetry.io/collector/pdata/pcommon"
++	"go.opentelemetry.io/collector/pdata/pmetric"
++)
++
++func TestEncodeBatchStableIdentityAndImmutableBytes(t *testing.T) {
++	b := Batch{Cluster: "cluster", Epoch: "epoch", Bucket: 1800, Coverage: Coverage{WindowUnknown: true},
++		Samples: []Sample{{Identity: MetricIdentity{"cluster", "epoch", "namespace", "pod", "uid", "container"}, Bucket: 1800, Delta: 3, Unknown: true}}}
++	m, err := EncodeBatch(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if m.ResourceMetrics().Len() != 1 || m.ResourceMetrics().At(0).Resource().Attributes().Len() != 0 {
++		t.Fatal("identity leaked into resource attributes")
++	}
++	want := map[string]int64{observedMetric: 3, identityUnknownMetric: 1, windowUnknownMetric: 1}
++	for i := 0; i < m.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().Len(); i++ {
++		metric := m.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(i)
++		v, ok := want[metric.Name()]
++		if !ok || metric.Type() != pmetric.MetricTypeGauge || metric.Gauge().DataPoints().Len() != 1 {
++			t.Fatal("metric shape")
++		}
++		dp := metric.Gauge().DataPoints().At(0)
++		if dp.IntValue() != v || dp.Timestamp() != pcommon.NewTimestampFromTime(time.Unix(1800, 0)) {
++			t.Fatal("metric point changed")
++		}
++		count := 6
++		if metric.Name() == windowUnknownMetric {
++			count = 2
++		}
++		if dp.Attributes().Len() != count {
++			t.Fatal("unexpected data point labels")
++		}
++		delete(want, metric.Name())
++	}
++	if len(want) != 0 {
++		t.Fatal("metric absent")
++	}
++	wire := &pmetric.ProtoMarshaler{}
++	a, err := wire.MarshalMetrics(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	retry, err := EncodeBatch(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	z, err := wire.MarshalMetrics(retry)
++	if err != nil || !bytes.Equal(a, z) {
++		t.Fatal("immutable exact batch encoding changed")
++	}
++	decoded, err := (&pmetric.ProtoUnmarshaler{}).UnmarshalMetrics(a)
++	if err != nil || decoded.DataPointCount() != 3 {
++		t.Fatal("actual pdata round-trip failed")
++	}
++}
++func TestEncodeBatchRefusesInvalidOrExcessiveSample(t *testing.T) {
++	good := Sample{Identity: MetricIdentity{"cluster", "epoch", "namespace", "pod", "uid", "container"}, Bucket: 1800, Delta: 3, Unknown: true}
++	for _, mutate := range []func(*Batch){
++		func(b *Batch) { b.Coverage.WindowUnknown = false },
++		func(b *Batch) { b.Samples[0].Unknown = false },
++		func(b *Batch) { b.Samples[0].Delta = math.MaxUint64 },
++		func(b *Batch) { b.Samples[0].Identity.UID = "" },
++		func(b *Batch) { b.Samples = append(b.Samples, b.Samples[0]) },
++		func(b *Batch) { b.Bucket = -30 },
++		func(b *Batch) { b.Samples[0].Bucket = 1770 },
++	} {
++		b := Batch{Cluster: "cluster", Epoch: "epoch", Bucket: 1800, Coverage: Coverage{WindowUnknown: true}, Samples: []Sample{good}}
++		mutate(&b)
++		m, err := EncodeBatch(b)
++		if err == nil || m.DataPointCount() != 0 {
++			t.Fatal("invalid batch was encoded")
++		}
++	}
++}
++
++// The fixture writes actual pinned pdata-encoded OTLP only into the explicit
++// private Linux runner scratch supplied by the isolated transport harness.
++func TestEncodeFixturePayload(t *testing.T) {
++	dir := os.Getenv("VOXIMO_RESTART_OTLP_FIXTURE_DIR")
++	if dir == "" {
++		t.Skip("isolated transport fixture absent")
++	}
++	bucket := time.Now().UTC().Truncate(30*time.Second).Unix() - 60
++	b := Batch{Cluster: "fixture-cluster", Epoch: "fixture-old", Bucket: bucket, Coverage: Coverage{WindowUnknown: true},
++		Samples: []Sample{{Identity: MetricIdentity{"fixture-cluster", "fixture-old", "synthetic", "same-pod", "same-uid", "operator"}, Bucket: bucket, Delta: 3, Unknown: true}}}
++	m, err := EncodeBatch(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	body, err := (&pmetric.ProtoMarshaler{}).MarshalMetrics(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// pdata MetricsData protobuf has the same repeated resource_metrics
++	// top-level field as ExportMetricsServiceRequest.
++	if err = os.WriteFile(filepath.Join(dir, "old.pb"), body, 0600); err != nil {
++		t.Fatal(err)
++	}
++	b.Epoch = "fixture-new"
++	b.Bucket = bucket + 30
++	b.Samples[0].Identity.Epoch = b.Epoch
++	b.Samples[0].Bucket = b.Bucket
++	b.Samples[0].Delta = 0
++	m, err = EncodeBatch(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	body, err = (&pmetric.ProtoMarshaler{}).MarshalMetrics(m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = os.WriteFile(filepath.Join(dir, "new.pb"), body, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
+--- /dev/null
++++ b/internal/restartobserver/supervised_test.go
+@@ -0,0 +1,249 @@
++package restartobserver
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++)
++
++// This is an attended isolated process supervisor, not a production authority.
++// It owns exact child OS handles and can refuse any replacement while either
++// the old stop or old drain is unproved.
++type supervisedProcess struct {
++	cmd             *exec.Cmd
++	input           io.WriteCloser
++	lines           chan string
++	owner           Ownership
++	waited, drained bool
++}
++type isolatedSupervisor struct {
++	live   *supervisedProcess
++	owners []Ownership
++}
++
++func (s *isolatedSupervisor) start(t *testing.T, ctx context.Context, after, through int64) (*supervisedProcess, error) {
++	t.Helper()
++	if s.live != nil && (!s.live.waited || !s.live.drained) {
++		return nil, fmt.Errorf("previous process stop or drain unknown")
++	}
++	nonce := make([]byte, 16)
++	if _, err := rand.Read(nonce); err != nil {
++		return nil, err
++	}
++	owner := Ownership{Cluster: "synthetic-cluster", Epoch: hex.EncodeToString(nonce), After: after, Through: through}
++	owners := append(append([]Ownership(nil), s.owners...), owner)
++	if err := ValidateOwnership(owners); err != nil {
++		return nil, err
++	}
++	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSupervisedProducerChild$", "-test.v")
++	cmd.Env = append(os.Environ(), "VOXIMO_RESTART_FIXTURE_CHILD=1", "VOXIMO_RESTART_FIXTURE_EPOCH="+owner.Epoch, "VOXIMO_RESTART_FIXTURE_AFTER="+strconv.FormatInt(after, 10), "VOXIMO_RESTART_FIXTURE_THROUGH="+strconv.FormatInt(through, 10))
++	input, err := cmd.StdinPipe()
++	if err != nil {
++		return nil, err
++	}
++	output, err := cmd.StdoutPipe()
++	if err != nil {
++		return nil, err
++	}
++	cmd.Stderr = cmd.Stdout
++	if err = cmd.Start(); err != nil {
++		return nil, err
++	}
++	child := &supervisedProcess{cmd: cmd, input: input, lines: make(chan string, 32), owner: owner}
++	s.live = child
++	s.owners = owners
++	go func() {
++		defer close(child.lines)
++		scan := bufio.NewScanner(output)
++		for scan.Scan() {
++			child.lines <- scan.Text()
++		}
++	}()
++	t.Cleanup(func() {
++		if !child.waited {
++			_ = child.input.Close()
++			_ = child.cmd.Process.Kill()
++			_ = child.cmd.Wait()
++			child.waited = true
++		}
++	})
++	return child, nil
++}
++func (p *supervisedProcess) line(t *testing.T, prefix string) string {
++	t.Helper()
++	deadline := time.After(5 * time.Second)
++	for {
++		select {
++		case v, ok := <-p.lines:
++			if !ok {
++				t.Fatalf("child ended without %s", prefix)
++			}
++			if strings.HasPrefix(v, prefix) {
++				return strings.TrimPrefix(v, prefix)
++			}
++		case <-deadline:
++			t.Fatal("child proof timeout")
++		}
++	}
++}
++func (p *supervisedProcess) stop(t *testing.T, drain bool) {
++	t.Helper()
++	command := "STOP"
++	if drain {
++		command = "DRAIN"
++	}
++	if _, err := fmt.Fprintln(p.input, command); err != nil {
++		t.Fatal(err)
++	}
++	if drain {
++		if got := p.line(t, "DRAINED "); got != p.owner.Epoch+" "+strconv.FormatInt(p.owner.Through, 10) {
++			t.Fatal("wrong drain receipt")
++		}
++		p.drained = true
++	}
++	p.input.Close()
++	// Wait only after the actual command, not on a Pod status or PID guess.
++	if err := p.cmd.Wait(); err != nil {
++		t.Fatal(err)
++	}
++	p.waited = p.cmd.ProcessState.Exited()
++	if !p.waited {
++		t.Fatal("no affirmative process stop proof")
++	}
++}
++func TestSupervisedProducerChild(t *testing.T) {
++	if os.Getenv("VOXIMO_RESTART_FIXTURE_CHILD") != "1" {
++		t.Skip("only supervised synthetic child")
++	}
++	after, err := strconv.ParseInt(os.Getenv("VOXIMO_RESTART_FIXTURE_AFTER"), 10, 64)
++	if err != nil {
++		t.Fatal(err)
++	}
++	through, err := strconv.ParseInt(os.Getenv("VOXIMO_RESTART_FIXTURE_THROUGH"), 10, 64)
++	if err != nil {
++		t.Fatal(err)
++	}
++	owner := Ownership{"synthetic-cluster", os.Getenv("VOXIMO_RESTART_FIXTURE_EPOCH"), after, through}
++	tr := New()
++	a := mustAdapter(t, tr, []Ownership{owner}, owner)
++	metricSnap(tr, metricPod("same-pod", "same-pod-uid", "base", 4))
++	g := metricWatch(tr, "base")
++	fmt.Printf("PROCESS %s %d\n", owner.Epoch, os.Getpid())
++	for i := 1; i <= 3; i++ {
++		at := after + int64(i)*30
++		metricEvent(tr, g, at, metricPod("same-pod", "same-pod-uid", strconv.Itoa(i), 4+int32(i)))
++		b := mustCollect(t, a, at)
++		data, err := json.Marshal(b)
++		if err != nil {
++			t.Fatal(err)
++		}
++		fmt.Printf("BATCH %s\n", data)
++	}
++	scan := bufio.NewScanner(os.Stdin)
++	if scan.Scan() && scan.Text() == "DRAIN" {
++		if owner.Through != after+90 {
++			t.Fatal("fixture cannot prove final drain")
++		}
++		fmt.Printf("DRAINED %s %d\n", owner.Epoch, owner.Through)
++	}
++}
++func TestSupervisedSingleProducerHandoff(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	s := &isolatedSupervisor{}
++	old, err := s.start(t, ctx, 1800, 1890)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pidProof := old.line(t, "PROCESS ")
++	if !strings.HasPrefix(pidProof, old.owner.Epoch+" ") {
++		t.Fatal("wrong exact old process receipt")
++	}
++	original := make([][]byte, 3)
++	var burst uint64
++	for i := range original {
++		original[i] = []byte(old.line(t, "BATCH "))
++		var b Batch
++		if err = json.Unmarshal(original[i], &b); err != nil {
++			t.Fatal(err)
++		}
++		if b.Epoch != old.owner.Epoch || b.Bucket != 1830+int64(i)*30 || !b.Coverage.WindowUnknown {
++			t.Fatal("old interval incorrect")
++		}
++		burst += b.Samples[0].Delta
++	}
++	if burst != 3 {
++		t.Fatal("true continuous burst lost")
++	}
++	if _, err = s.start(t, ctx, 1890, 1980); err == nil {
++		t.Fatal("old OS process still running; replacement admitted")
++	}
++	old.stop(t, true)
++	newChild, err := s.start(t, ctx, 1890, 1980)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if newChild.owner.Epoch == old.owner.Epoch {
++		t.Fatal("same-Pod process reused epoch")
++	}
++	newChild.line(t, "PROCESS ")
++	var newBurst uint64
++	for i := 0; i < 3; i++ {
++		var b Batch
++		if err = json.Unmarshal([]byte(newChild.line(t, "BATCH ")), &b); err != nil {
++			t.Fatal(err)
++		}
++		if b.Samples[0].Identity.UID != "same-pod-uid" || b.Epoch != newChild.owner.Epoch || b.Bucket != 1920+int64(i)*30 || !b.Coverage.WindowUnknown {
++			t.Fatal("new interval or identity wrong")
++		}
++		newBurst += b.Samples[0].Delta
++	}
++	if newBurst != 3 {
++		t.Fatal("new continuous burst lost")
++	}
++	// An encoded old retry is opaque original bytes; re-encoding with a new
++	// epoch would be a different payload and is not the retained retry.
++	var retry Batch
++	json.Unmarshal(original[0], &retry)
++	same, err := json.Marshal(retry)
++	if err != nil || !bytes.Equal(same, original[0]) {
++		t.Fatal("original retry changed")
++	}
++	retry.Epoch = newChild.owner.Epoch
++	restamped, _ := json.Marshal(retry)
++	if bytes.Equal(restamped, original[0]) {
++		t.Fatal("restamped retry accepted")
++	}
++	newChild.stop(t, true)
++}
++func TestSupervisedMissingDrainHoldsReplacement(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	s := &isolatedSupervisor{}
++	old, err := s.start(t, ctx, 1800, 1890)
++	if err != nil {
++		t.Fatal(err)
++	}
++	old.line(t, "PROCESS ")
++	for i := 0; i < 3; i++ {
++		old.line(t, "BATCH ")
++	}
++	old.stop(t, false)
++	if !old.waited || old.drained {
++		t.Fatal("bad stop/drain proof")
++	}
++	if _, err = s.start(t, ctx, 1890, 1980); err == nil {
++		t.Fatal("missing drain admitted replacement")
++	}
++}
